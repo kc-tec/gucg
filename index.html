@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Unique Global Code Generator</title>
+    <!-- Load Tailwind CSS from CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* Custom font */
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f3f4f6;
+        }
+        .code-display {
+            letter-spacing: 0.1em;
+        }
+        .copied-message {
+            transition: opacity 0.3s ease-in-out;
+        }
+        /* Simple spinner */
+        .spinner {
+            border: 4px solid rgba(255, 255, 255, 0.3);
+            border-radius: 50%;
+            border-top: 4px solid white;
+            width: 20px;
+            height: 20px;
+            -webkit-animation: spin 1s linear infinite;
+            animation: spin 1s linear infinite;
+            display: inline-block;
+            vertical-align: middle;
+            margin-right: 8px;
+        }
+        @-webkit-keyframes spin {
+            0% { -webkit-transform: rotate(0deg); }
+            100% { -webkit-transform: rotate(360deg); }
+        }
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+    </style>
+</head>
+<body class="min-h-screen flex items-center justify-center p-4">
+
+    <!-- Main Container Card -->
+    <div id="app-container" class="bg-white p-6 md:p-10 rounded-xl shadow-2xl w-full max-w-md text-center border-t-4 border-indigo-600">
+        
+        <h1 class="text-3xl font-extrabold text-gray-800 mb-2">
+            Global Unique Code Generator
+        </h1>
+        <p class="text-gray-500 mb-6">
+            Uses Firestore to guarantee non-repeating 6-digit codes across all users and devices.
+        </p>
+
+        <!-- Loading Indicator -->
+        <div id="loading" class="text-indigo-600 font-semibold mb-6">
+            Connecting to Database...
+        </div>
+
+        <!-- Code Display Area -->
+        <div 
+            id="codeDisplay" 
+            class="code-display bg-gray-100 text-gray-900 font-mono text-5xl md:text-7xl p-8 rounded-lg mb-6 select-all transition duration-300 ease-in-out cursor-pointer hover:shadow-inner hidden"
+        >
+            ------
+        </div>
+        
+        <!-- Action Buttons -->
+        <div class="space-y-4">
+            <button 
+                id="generateButton" 
+                class="w-full py-3 px-6 bg-indigo-600 text-white font-bold rounded-lg shadow-lg hover:bg-indigo-700 transition duration-150 transform hover:scale-[1.02] active:scale-[0.98] focus:outline-none focus:ring-4 focus:ring-indigo-300 disabled:opacity-50"
+                disabled
+            >
+                <span id="buttonText">Initialize App...</span>
+            </button>
+
+            <!-- Status and Copy Messages -->
+            <div id="statusMessage" class="h-6 text-sm font-medium text-green-600 copied-message opacity-0">
+                Code copied to clipboard!
+            </div>
+            <div id="errorBox" class="text-sm font-medium text-red-600 hidden">
+                <p>Error: Check console for configuration or permission issues.</p>
+            </div>
+        </div>
+
+        <!-- User Info -->
+        <div class="mt-6 pt-4 border-t border-gray-200">
+            <p class="text-xs text-gray-500">
+                Current User ID: 
+                <span id="userIdDisplay" class="font-mono font-semibold text-gray-700 break-all">Authenticating...</span>
+            </p>
+        </div>
+    </div>
+
+    <!-- Firebase SDK Imports -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, runTransaction, doc, collection, setDoc, serverTimestamp, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // IMPORTANT: PASTE YOUR FIREBASE CONFIG HERE BEFORE DEPLOYING TO GITHUB!
+        // 1. Go to your Firebase project console.
+        // 2. Add a new Web App (</>) and copy the config object.
+        const firebaseConfig = {
+             apiKey: "AIzaSyB5LEbu9dIGD9_JPl0aict1g-2PCguVaYM", // <--- REPLACE THIS
+             authDomain: "idyllic-analyst-381601.firebaseapp.com", // <--- REPLACE THIS
+             projectId: "idyllic-analyst-381601", // <--- REPLACE THIS
+             storageBucket: "YOUR_STORAGE_BUCKET",
+             messagingSenderId: "YOUR_MESSAGING_SENDER_ID",
+             appId: "YOUR_APP_ID"
+        };
+        const customAppId = "unique-code-generator-v1"; // Use a fixed App ID for the Firestore path
+
+        // --- GLOBAL APP STATE ---
+        let db;
+        let auth;
+        let currentUserId = null;
+        const MAX_POSSIBILITIES = 1000000;
+        const CODE_LENGTH = 6;
+        let isAuthReady = false;
+
+        // --- DOM Elements ---
+        const codeDisplay = document.getElementById('codeDisplay');
+        const generateButton = document.getElementById('generateButton');
+        const buttonText = document.getElementById('buttonText');
+        const statusMessage = document.getElementById('statusMessage');
+        const errorBox = document.getElementById('errorBox');
+        const userIdDisplay = document.getElementById('userIdDisplay');
+        const loadingDiv = document.getElementById('loading');
+        
+        // --- UTILITY FUNCTIONS ---
+
+        /**
+         * Simple exponential backoff for retries.
+         */
+        const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+        /**
+         * Path to the public collection where used codes are stored.
+         */
+        function getCodesCollection() {
+             return collection(db, 'artifacts', customAppId, 'public', 'data', 'unique_codes');
+        }
+
+        /**
+         * Attempts to generate a unique 6-digit code and reserve it in Firestore
+         * using a transaction for concurrency safety.
+         * @returns {string | null} The unique code or null on exhaustion/failure.
+         */
+        async function generateAndReserveUniqueCode() {
+            if (!db || !currentUserId) {
+                console.error("Firestore not initialized or user not logged in.");
+                return null;
+            }
+
+            const codesRef = getCodesCollection();
+            
+            let attempts = 0;
+            const MAX_ATTEMPTS = 50; 
+
+            while (attempts < MAX_ATTEMPTS) {
+                attempts++;
+                
+                // 1. Generate a random 6-digit code string (e.g., "001234")
+                const num = Math.floor(Math.random() * MAX_POSSIBILITIES);
+                const code = String(num).padStart(CODE_LENGTH, '0');
+                
+                const codeDocRef = doc(codesRef, code);
+
+                try {
+                    // 2. Start a transaction
+                    const result = await runTransaction(db, async (transaction) => {
+                        const codeDoc = await transaction.get(codeDocRef);
+
+                        // 3. Check if the code already exists (document present)
+                        if (codeDoc.exists()) {
+                            // Code already used. Throw an error to retry the transaction loop.
+                            throw new Error('DUPLICATE_FOUND');
+                        }
+
+                        // 4. Code is unique! Reserve it by writing the document.
+                        transaction.set(codeDocRef, {
+                            generatedBy: currentUserId,
+                            timestamp: serverTimestamp(),
+                            codeValue: code
+                        });
+
+                        return code; 
+                    });
+
+                    // If the transaction completed successfully, return the reserved code.
+                    return result;
+
+                } catch (e) {
+                    if (e.message === 'DUPLICATE_FOUND') {
+                        // Expected and handles random collision. Loop continues.
+                        console.log(`Attempt ${attempts}: Duplicate code ${code} found. Retrying...`);
+                        await sleep(50);
+                    } else if (e.code === 'aborted') {
+                        // Transaction aborted by Firebase (contention). Loop continues.
+                        console.warn(`Attempt ${attempts}: Firestore transaction aborted. Retrying...`);
+                        await sleep(100);
+                    } else {
+                        // Critical error (e.g., network, permissions)
+                        console.error("Critical Firestore error during transaction:", e);
+                        errorBox.classList.remove('hidden');
+                        throw e; // Stop execution on critical error
+                    }
+                }
+            }
+
+            console.warn(`Failed to find a unique code after ${MAX_ATTEMPTS} attempts.`);
+            return null;
+        }
+
+        /**
+         * Handles the button click to generate and display a new code.
+         */
+        async function handleGeneration() {
+            if (!isAuthReady || generateButton.disabled) return;
+
+            // 1. Set Loading State
+            statusMessage.classList.add('opacity-0');
+            errorBox.classList.add('hidden');
+            generateButton.disabled = true;
+            buttonText.innerHTML = '<div class="spinner"></div> Generating...';
+            codeDisplay.textContent = '...';
+
+            try {
+                // 2. Attempt to generate and reserve the code
+                const newCode = await generateAndReserveUniqueCode();
+                
+                // 3. Update UI based on result
+                if (newCode) {
+                    codeDisplay.textContent = newCode;
+                    generateButton.disabled = false;
+                    buttonText.textContent = 'Generate New Unique Code';
+                } else {
+                    codeDisplay.textContent = "FAILED";
+                    errorBox.classList.remove('hidden');
+                    errorBox.querySelector('p').textContent = "Failed to find a unique code after multiple retries.";
+                    generateButton.disabled = true;
+                    buttonText.textContent = 'Failure/Limit Reached';
+                }
+
+            } catch (e) {
+                console.error("Generation failed:", e);
+                codeDisplay.textContent = "ERROR";
+                errorBox.classList.remove('hidden');
+                errorBox.querySelector('p').textContent = `Critical Error. See console.`;
+                generateButton.disabled = true;
+                buttonText.textContent = 'Critical Error';
+            }
+        }
+
+
+        /**
+         * Copies the current displayed code to the clipboard.
+         */
+        function copyCode() {
+            const code = codeDisplay.textContent;
+            if (code === '------' || code === '...' || code === 'ERROR' || code === 'FAILED') return;
+            
+            try {
+                const tempInput = document.createElement('textarea');
+                tempInput.value = code;
+                document.body.appendChild(tempInput);
+                tempInput.select();
+                document.execCommand('copy');
+                document.body.removeChild(tempInput);
+                
+                statusMessage.classList.remove('opacity-0');
+                setTimeout(() => {
+                    statusMessage.classList.add('opacity-0');
+                }, 2000);
+
+            } catch (err) {
+                console.error('Could not copy text: ', err);
+            }
+        }
+
+        // --- FIREBASE INITIALIZATION ---
+
+        function initFirebase() {
+            try {
+                if (firebaseConfig.apiKey === "YOUR_API_KEY") {
+                    loadingDiv.textContent = "ERROR: Please update firebaseConfig with your actual keys.";
+                    errorBox.classList.remove('hidden');
+                    return;
+                }
+
+                // Initialize services
+                const app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                
+                // Enable debug logging for Firestore
+                setLogLevel('Debug');
+
+                // Start Anonymous Authentication
+                onAuthStateChanged(auth, async (user) => {
+                    if (user) {
+                        currentUserId = user.uid;
+                    } else {
+                        try {
+                            const userCredential = await signInAnonymously(auth);
+                            currentUserId = userCredential.user.uid;
+                        } catch (error) {
+                            console.error("Anonymous Authentication failed:", error);
+                            currentUserId = 'Auth_Error';
+                            errorBox.classList.remove('hidden');
+                        }
+                    }
+
+                    // Once auth is ready, update UI and enable generation
+                    isAuthReady = true;
+                    userIdDisplay.textContent = currentUserId;
+                    loadingDiv.classList.add('hidden');
+                    codeDisplay.classList.remove('hidden');
+                    generateButton.disabled = false;
+                    buttonText.textContent = 'Generate New Unique Code';
+
+                });
+            } catch (e) {
+                console.error("Failed to initialize Firebase:", e);
+                loadingDiv.textContent = "Error during initialization.";
+                errorBox.classList.remove('hidden');
+            }
+        }
+
+        // Start initialization on load
+        window.onload = initFirebase;
+
+        // Attach event listeners to the DOM elements 
+        generateButton.addEventListener('click', handleGeneration);
+        codeDisplay.addEventListener('click', copyCode);
+        
+    </script>
+</body>
+</html>
